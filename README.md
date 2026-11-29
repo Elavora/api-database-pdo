@@ -20,6 +20,10 @@ e `TransactionManager` (o mesmo `PdoDatabase`, usado pelo atributo `Transaction`
 `PdoDatabase` tem os métodos `execute`, `fetch`, `fetchAll`, `value`, `select`, `insert`,
 `update`, `delete` e `exists`.
 
+Opcionalmente, `TransientRetry` repete uma operação que falhe por deadlock (SQLSTATE `40P01`) ou falha de
+serialização (`40001`), só fora de transação aberta, com espera aleatória e orçamento de tempo; ao esgotar,
+relança a exceção original. Veja a seção `TransientRetry` do guia de uso.
+
 A especificação completa, com regras e exemplos, está em [docs/USO.md](docs/USO.md).
 
 ## Instalação

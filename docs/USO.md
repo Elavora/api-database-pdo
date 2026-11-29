@@ -251,6 +251,143 @@ contendo `(1, 'Ana', 1)`, `(2, 'Bia', 0)` e `(3, 'Caio', 1)` em SQLite:
 - Devolve `true` se houver ao menos uma linha, `false` se não houver.
   Com `where` `null` em tabela vazia, devolve `false`.
 
+### `TransientRetry`
+
+Executor opcional que repete uma operação de banco quando ela falha por erro transitório.
+Não é registrado no container pela `PdoExtension`: a aplicação cria o objeto onde precisar.
+Nenhum método existente muda; quem não usa `TransientRetry` não vê diferença.
+
+```php
+public function __construct(
+    PdoDatabase $database,
+    int $attempts = 3,
+    int $budgetMilliseconds = 2000,
+    int $minDelayMilliseconds = 20,
+    int $maxDelayMilliseconds = 60,
+    ?callable $now = null,
+    ?callable $sleep = null,
+    ?callable $random = null,
+)
+public function run(callable $operation, ?int $attempts = null, ?int $budgetMilliseconds = null): mixed
+public static function isTransient(Throwable $exception): bool
+```
+
+#### Quais erros são repetidos
+
+`isTransient()` devolve `true` só para uma `PDOException` cujo SQLSTATE seja:
+
+| SQLSTATE | Significado |
+| --- | --- |
+| `40P01` | deadlock detectado (Postgres) |
+| `40001` | falha de serialização |
+
+O SQLSTATE é lido de `$exception->errorInfo[0]`; se `errorInfo` for `null`, vale `(string) $exception->getCode()`.
+Qualquer outra exceção devolve `false`: outro SQLSTATE (por exemplo `23505`, violação de unicidade),
+`PDOException` sem SQLSTATE reconhecido e qualquer `Throwable` que não seja `PDOException`
+(`RuntimeException`, `TypeError`...). Uma exceção que apenas carrega uma `PDOException` em `getPrevious()`
+não é desembrulhada: não é repetida.
+
+#### `run()`
+
+`run($operation)` chama `$operation()` (sem argumentos) e devolve o que ela devolver.
+`$operation` pode ser qualquer `callable`; o valor de retorno, inclusive `null`, passa intacto.
+
+Parâmetros:
+
+- `$attempts`: total de execuções permitidas, contando a primeira. `null` usa o valor do construtor
+  (padrão `3`). `1` significa nenhuma repetição.
+- `$budgetMilliseconds`: tempo máximo, em milissegundos, que `run()` pode gastar. `null` usa o valor do construtor
+  (padrão `2000`). `0` impede qualquer espera, então não há repetição.
+
+Fluxo, em ordem, a cada falha da `$operation`:
+
+1. Se a exceção não for transitória (`isTransient()` falso), ela é relançada na hora, sem espera.
+2. Se houver transação aberta na conexão (`$database->connection()->inTransaction()` verdadeiro **no momento da
+   falha**), ela é relançada na hora. A transação inteira já está abortada pelo banco, então repetir só o último
+   comando não conserta nada. Quem abriu a transação decide se refaz tudo.
+3. Se esta já era a última tentativa (`$attempts` execuções feitas), ela é relançada.
+4. Sorteia-se a espera (veja abaixo). Se o tempo já gasto desde o início de `run()` somado à espera passar de
+   `$budgetMilliseconds`, a exceção é relançada, sem dormir.
+5. Caso contrário, dorme-se a espera e a operação roda de novo.
+
+Ao esgotar tentativas ou orçamento, `run()` relança **a própria exceção original** da última falha
+(mesma instância, mesma classe, mesmos `errorInfo` e mensagem). Não embrulha nem troca a exceção.
+
+A verificação de transação acontece a cada falha, não só no início. Por isso:
+
+- `run()` chamado com transação aberta (`begin()` antes): a primeira falha transitória sobe sem repetir.
+- `run()` cuja `$operation` abre e fecha a própria transação (`begin()`, `commit()` ou `rollback()` dentro do
+  `callable`) é repetido normalmente, desde que, na hora da falha, a transação já esteja encerrada.
+  Se a falha ocorrer com a transação ainda aberta, sobe sem repetir.
+
+#### Espera com jitter
+
+A espera antes da repetição de número `k` (`k = 1` é a espera depois da primeira falha) é um inteiro sorteado,
+com limites inclusivos, entre `minDelayMilliseconds * 2^(k-1)` e `maxDelayMilliseconds * 2^(k-1)`.
+Com os padrões (`20` e `60`):
+
+| Espera | Janela (ms) |
+| --- | --- |
+| depois da 1ª falha | 20 a 60 |
+| depois da 2ª falha | 40 a 120 |
+| depois da 3ª falha | 80 a 240 |
+
+O sorteio usa `random_int($min, $max)` por padrão. Uma espera de `w` ms é tolerada só se
+`tempoGasto + w <= budgetMilliseconds` (igual ao orçamento ainda passa). O `tempoGasto` é medido com um relógio
+monotônico em milissegundos desde o início de `run()`, e inclui o tempo das execuções da `$operation`.
+
+#### Relógio, sono e sorteio injetáveis
+
+Para testar sem dormir, o construtor aceita:
+
+- `$now`: `callable(): float|int`, milissegundos monotônicos. Padrão: `hrtime(true) / 1_000_000`.
+- `$sleep`: `callable(int): void`, dorme N milissegundos. Padrão: `usleep($ms * 1000)`.
+- `$random`: `callable(int, int): int`, inteiro entre `min` e `max` inclusive. Padrão: `random_int`.
+
+`$sleep` recebe exatamente o valor devolvido por `$random` (a espera sorteada).
+`$random` recebe os limites da janela da repetição corrente, como na tabela acima.
+
+#### Validação
+
+O construtor e `run()` lançam `InvalidArgumentException` quando:
+
+- `$attempts` for menor que `1`;
+- `$budgetMilliseconds` for negativo;
+- `$minDelayMilliseconds` for negativo ou maior que `$maxDelayMilliseconds` (só no construtor).
+
+Em `run()` o valor inválido é checado antes de chamar `$operation`, que então nunca roda.
+
+#### Exemplos
+
+Repetir uma gravação que dispara um gatilho sujeito a deadlock:
+
+```php
+use Elavora\Api\Extension\DatabasePdo\PdoDatabase;
+use Elavora\Api\Extension\DatabasePdo\TransientRetry;
+
+$database = $application->container()->get(PdoDatabase::class);
+$retry = new TransientRetry($database);
+
+$id = $retry->run(fn () => $database->insert('documents', ['name' => 'contrato']));
+```
+
+Comportamentos, com `attempts` padrão (`3`) e banco em autocommit:
+
+| Situação | Resultado |
+| --- | --- |
+| `$operation` não falha | roda 1 vez; `run()` devolve o retorno dela |
+| falha `40P01` na 1ª e funciona na 2ª | roda 2 vezes, dorme 1 vez; devolve o retorno da 2ª |
+| falha `40001` nas 3 execuções | roda 3 vezes, dorme 2 vezes; relança a exceção da 3ª |
+| falha `23505` | roda 1 vez, sem dormir; relança a exceção |
+| falha `RuntimeException` | roda 1 vez, sem dormir; relança a exceção |
+| `run($op, 1)` e falha `40P01` | roda 1 vez; relança a exceção |
+| `run($op, 5, 0)` e falha `40P01` | roda 1 vez; orçamento 0 não permite esperar; relança |
+| `begin()` antes e falha `40P01` | roda 1 vez, sem dormir; relança (transação aberta) |
+| `run($op, 0)` | `InvalidArgumentException`, `$op` não roda |
+
+Contraexemplo do problema que o executor resolve: sem `TransientRetry`, a `PDOException` de deadlock
+(`errorInfo[0] === '40P01'`) chega crua à aplicação, que precisa escrever a repetição sozinha.
+
 ### `PdoExtension implements Extension`
 
 ```php
